@@ -176,6 +176,10 @@ def _stl_predict(
     }
 
 
+# The most days a forecast_start may lie past the history's end (they are modelled, then dropped).
+MAX_FORECAST_LEAD_DAYS = 366
+
+
 def _forecast_window(
     actual_days: Sequence, requested_days: int, explicit: bool = False,
 ) -> tuple[pd.Timestamp, int]:
@@ -215,7 +219,14 @@ def build_stl_forecast(
     progress_callback: Optional[Callable[[int, str], None]] = None,
     history_end: Optional[pd.Timestamp] = None,
     annual_seasonality: str = "auto",
+    forecast_start: Optional[pd.Timestamp] = None,
 ) -> tuple[pd.DataFrame, dict]:
+    """
+    ``forecast_start``: the first day to return, when it is later than the day after the history's last day (an upload
+    that ends weeks ago, forecast from tomorrow). ``forecast_days`` then counts from it; the models still run on from
+    the history's end so trend and seasonality stay continuous, and the days in between are dropped. Earlier or
+    omitted: the forecast starts the day after the history, as before.
+    """
     if not file_paths:
         raise ValueError("Upload at least one CDR dataset with one or more days of valid records.")
     if filenames is not None and len(filenames) != len(file_paths):
@@ -295,6 +306,15 @@ def build_stl_forecast(
     actual_days = sorted(historical["interval_start"].dt.normalize().unique())
     # Backtests set history_end and need the exact held-out horizon, even when it is 365 days.
     start, forecast_days = _forecast_window(actual_days, forecast_days, explicit=history_end is not None)
+    # Days modelled between the history's end and forecast_start, then dropped from the output.
+    lead_days = 0
+    if forecast_start is not None:
+        lead_days = max(0, (pd.Timestamp(forecast_start).normalize() - start).days)
+        if lead_days > MAX_FORECAST_LEAD_DAYS:
+            raise ValueError(
+                f"The data ends {(start - pd.Timedelta(days=1)).date()}, more than {MAX_FORECAST_LEAD_DAYS} days before "
+                f"forecast_start {pd.Timestamp(forecast_start).date()}. Upload more recent history."
+            )
     history_start = pd.Timestamp(actual_days[0])
     history_end = pd.Timestamp(actual_days[-1]) + pd.Timedelta(days=1)
     history_days = (history_end - history_start).days
@@ -320,7 +340,9 @@ def build_stl_forecast(
     call_series, missing_days = _fill_missing_days(
         call_series, {pd.Timestamp(day) for day in actual_days}, intervals_per_day,
     )
-    future_index = pd.date_range(start=start, periods=forecast_days * intervals_per_day, freq=f"{interval_minutes}min")
+    model_days = lead_days + forecast_days
+    future_index = pd.date_range(start=start, periods=model_days * intervals_per_day, freq=f"{interval_minutes}min")
+    output_start = start + pd.Timedelta(days=lead_days)
     use_stl = history_days >= 14 and len(call_series) >= 2 * resolved_period
     use_annual = use_stl and annual_seasonality == "auto" and history_days >= MIN_ANNUAL_HISTORY_DAYS
     decomposition = {
@@ -329,7 +351,7 @@ def build_stl_forecast(
         "zero_filled_intervals": int(len(call_series) - len(historical) - missing_days * intervals_per_day),
         "missing_days_filled": missing_days,
         "historical_span_days": int(history_days),
-        "prediction_start": start.isoformat(),
+        "prediction_start": output_start.isoformat(),
         "seasonal_period": resolved_period,
         "applied": use_stl,
         "annual_seasonality": use_annual,
@@ -372,7 +394,7 @@ def build_stl_forecast(
         }
         future_values = []
         expected_values = []
-        for day in pd.date_range(start=start, periods=forecast_days, freq="D"):
+        for day in pd.date_range(start=start, periods=model_days, freq="D"):
             profile = _predict_day_profile(profiles, day)
             profiles[day.normalize()] = profile
             expected_values.extend(profile.tolist())
@@ -390,6 +412,9 @@ def build_stl_forecast(
         # Staffing uses the unrounded expectation: 0.2 calls per interval still needs someone answering.
         "expected_calls": np.round(np.asarray(expected_values, dtype=float), 4),
     })
+    if lead_days:
+        # Only forecast_start onwards is returned (and staffed).
+        future = future.loc[future["interval_start"] >= output_start].reset_index(drop=True)
 
     if progress_callback:
         progress_callback(65, "Estimating slot-level Average Handling Times (AHT)...")

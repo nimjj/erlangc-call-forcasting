@@ -4,6 +4,8 @@ import shutil
 from pathlib import Path
 from typing import Sequence
 
+import pandas as pd
+
 from app.core.forecasting.stl import build_stl_forecast
 from app.core.forecasting.aggregates import build_dashboard_aggregates
 from app.workers.compute import release_slot, run_in_process
@@ -25,6 +27,7 @@ def build_forecast_response(
     max_agents: int,
     include_forecast_rows: bool,
     annual_seasonality: str = "auto",
+    forecast_start: str | None = None,
 ) -> dict:
     """The /stl-forecast response. Top level so it can run in a worker process."""
     forecast, summary = build_stl_forecast(
@@ -40,6 +43,7 @@ def build_forecast_response(
         shrinkage=shrinkage,
         max_occupancy=max_occupancy,
         max_agents=max_agents,
+        forecast_start=pd.Timestamp(forecast_start) if forecast_start else None,
     )
     response = {
         **summary,
@@ -49,6 +53,7 @@ def build_forecast_response(
             "seasonal_period": summary["seasonal_period"],
             "trend_lookback_days": trend_lookback_days,
             "annual_seasonality": annual_seasonality,
+            "forecast_start": summary["decomposition_summary"]["prediction_start"][:10],
             "target_seconds": target_seconds,
             "target_service_level_percent": target_service_level,
             "shrinkage_percent": shrinkage,

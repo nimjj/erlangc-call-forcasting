@@ -1,6 +1,8 @@
 pandas==3.0.6
 pyworkforce==0.5.4
 fastapi==0.142.2
+# fastapi needs opentelemetry-api>=1.44 but breaks on 1.46 (get_logger() TypeError): pinned.
+opentelemetry-api==1.45.2
 uvicorn[standard]==0.54.0
 python-multipart==0.0.32
 numpy==2.5.3

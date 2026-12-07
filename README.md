@@ -39,7 +39,7 @@ python tools/smoke_test.py
 # 8 of 8 checks passed
 ```
 
-Then open **http://127.0.0.1:8010/docs** for the interactive API. Opening `/` returns a short JSON message, because the container has no browser dashboard.
+Then open **http://127.0.0.1:8010/docs** for the interactive API (only with `DOCS_ENABLED=true`; the docs are off by default because they list every endpoint). Opening `/` returns a short JSON message, because the container has no browser dashboard.
 
 | Task | Command |
 |---|---|
@@ -53,7 +53,7 @@ Then open **http://127.0.0.1:8010/docs** for the interactive API. Opening `/` re
 
 ## Your first forecast and schedule
 
-Send your own CDR files (see [accepted formats](ARCHITECTURE.md#61-cdr-input)). With one year or more of history and `forecast_days=365`, the service forecasts the next calendar year.
+Send your own CDR files (see [accepted formats](ARCHITECTURE.md#61-cdr-input)). With one year or more of history and `forecast_days=365`, the service forecasts the next calendar year. To forecast from a later day than the day after the history (an upload that ends weeks ago, forecast from tomorrow), send `forecast_start=YYYY-MM-DD`; `forecast_days` then counts from it.
 
 ```bash
 # 1. Forecast
@@ -125,7 +125,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --reload
 ```
 
-On Linux or macOS use `source .venv/bin/activate`. Then open http://127.0.0.1:8010/docs for the API.
+On Linux or macOS use `source .venv/bin/activate`. Then open http://127.0.0.1:8010/docs for the API (set `DOCS_ENABLED=true` first).
 
 ## Checking quality
 

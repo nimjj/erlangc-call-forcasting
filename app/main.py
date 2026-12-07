@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import hmac
 import json
 import time
@@ -61,8 +63,13 @@ class RequestGuard:
         await self.app(scope, limited_receive, send)
 
 
+# /docs, /redoc and /openapi.json map every endpoint: served only when DOCS_ENABLED=true (local/dev).
+_DOCS_OFF = {} if os.getenv("DOCS_ENABLED", "false").strip().lower() == "true" else {
+    "docs_url": None, "redoc_url": None, "openapi_url": None}
+
 def create_app() -> FastAPI:
     application = FastAPI(
+        **_DOCS_OFF,
         title="CDR STL Forecast & Agent Scheduling API",
         description=(
             "Contact-centre demand forecasting using STL with short-history rolling profiles, Erlang C staffing, "

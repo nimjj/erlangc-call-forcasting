@@ -1,0 +1,19 @@
+# Security scan for every pull request and every push to master (added after the 2026-12-04 security test).
+# Fails on High/Critical: known-vulnerable dependencies, committed secrets, Dockerfile misconfigurations.
+# Pipelines has to be enabled once in Repository settings -> Pipelines -> Settings.
+image: aquasec/trivy:0.76.0
+
+definitions:
+  steps:
+    - step: &security
+        name: Security scan (Trivy)
+        script:
+          - trivy fs --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret,misconfig --ignore-unfixed --skip-dirs node_modules --skip-dirs target --skip-dirs venv --skip-dirs .venv .
+
+pipelines:
+  pull-requests:
+    "**":
+      - step: *security
+  branches:
+    master:
+      - step: *security
