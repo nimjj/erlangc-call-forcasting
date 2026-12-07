@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -32,6 +33,16 @@ async def _save_upload(upload: UploadFile, destination: Path) -> None:
             output.write(chunk)
     if total_bytes == 0:
         raise HTTPException(status_code=400, detail=f"{upload.filename or 'Uploaded file'} is empty.")
+
+def _check_forecast_start(value: str | None) -> str | None:
+    """A YYYY-MM-DD date, or None. Returned as an ISO date string (it crosses into the worker process)."""
+    if value is None or not value.strip():
+        return None
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="forecast_start must be a date like 2026-12-01.") from None
+
 
 def _check_percentages(shrinkage: float) -> None:
     # Percent fields take whole percentages. Between 0 and 1 the core would read a value as a fraction
@@ -82,11 +93,13 @@ async def stl_forecast(
     max_occupancy: Annotated[float, Form(ge=1, le=100, description="Most of an agent's time that may go to calls, in percent. Default 85 (85-90 is typical); 100 = no cap.")] = 85,
     max_agents: Annotated[int, Form(ge=1, le=MAX_AGENT_COUNT)] = 1000,
     include_forecast_rows: Annotated[bool, Form()] = True,
+    forecast_start: Annotated[str | None, Form(description="First day to forecast (YYYY-MM-DD), e.g. tomorrow for an upload that ends weeks ago. Used when later than the day after the history's last day; forecast_days then counts from it. At most 366 days after the history. Omitted: the day after the history.")] = None,
 ) -> dict:
     _check_uploads(files)
     _check_percentages(shrinkage)
     if forecast_days < 1 or forecast_days > MAX_FORECAST_DAYS:
         raise HTTPException(status_code=400, detail=f"forecast_days must be between 1 and {MAX_FORECAST_DAYS}.")
+    forecast_start = _check_forecast_start(forecast_start)
 
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -106,6 +119,7 @@ async def stl_forecast(
                 max_occupancy=max_occupancy,
                 max_agents=max_agents,
                 include_forecast_rows=include_forecast_rows,
+                forecast_start=forecast_start,
             )
     except HTTPException:
         raise
@@ -128,6 +142,7 @@ async def stl_forecast_async(
     max_occupancy: Annotated[float, Form(ge=1, le=100, description="Most of an agent's time that may go to calls, in percent. Default 85 (85-90 is typical); 100 = no cap.")] = 85,
     max_agents: Annotated[int, Form(ge=1, le=MAX_AGENT_COUNT)] = 1000,
     include_forecast_rows: Annotated[bool, Form()] = True,
+    forecast_start: Annotated[str | None, Form(description="First day to forecast (YYYY-MM-DD), e.g. tomorrow for an upload that ends weeks ago. Used when later than the day after the history's last day; forecast_days then counts from it. At most 366 days after the history. Omitted: the day after the history.")] = None,
 ) -> dict:
     """
     Non-blocking Asynchronous Endpoint.
@@ -139,6 +154,7 @@ async def stl_forecast_async(
     _check_percentages(shrinkage)
     if forecast_days < 1 or forecast_days > MAX_FORECAST_DAYS:
         raise HTTPException(status_code=400, detail=f"forecast_days must be between 1 and {MAX_FORECAST_DAYS}.")
+    forecast_start = _check_forecast_start(forecast_start)
     # The slot is held until the job finishes (released by the worker), so queued jobs are bounded too.
     if not reserve_slot():
         raise busy()
@@ -164,6 +180,7 @@ async def stl_forecast_async(
             max_occupancy=max_occupancy,
             max_agents=max_agents,
             include_forecast_rows=include_forecast_rows,
+            forecast_start=forecast_start,
         )
         return {
             "status": "queued",
