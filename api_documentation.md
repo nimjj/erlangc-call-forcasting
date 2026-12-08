@@ -1,6 +1,6 @@
 # API Documentation — CDR STL Forecast & Agent Scheduling API
 
-**Version:** `4.4.0`
+**Version:** `5.0.0`
 
 **Default base URL:** `http://127.0.0.1:8000`
 
@@ -45,7 +45,7 @@ Returns service information and documentation link:
 ```json
 {
   "status": "healthy",
-  "version": "4.4.0"
+  "version": "5.0.0"
 }
 ```
 
@@ -70,13 +70,19 @@ multipart/form-data
 | `forecast_days` | integer | `365` | no | 1-3650; the default 365 selects the automatic forecast period below |
 | `seasonal_period` | integer or omitted | automatic | no | STL cycle length in intervals; >= 2 when nonzero; omitted/0 resolves to intervals per week |
 | `trend_lookback_days` | integer | `90` | no | Recent days of STL trend used for linear extrapolation; >= 7 |
-| `annual_seasonality` | `auto` or `off` | `auto` | no | `auto` uses the daily model with annual seasonality and US holidays when history spans at least 365 days; `off` keeps the interval-level weekly STL |
+| `annual_seasonality` | `auto` or `off` | `auto` | no | `auto` uses the daily model with annual seasonality and US holidays when history spans at least 365 days (28 to 364 days: the same daily model without a yearly curve, when `trend_blend=auto`); `off` keeps the interval-level weekly STL |
 | `target_seconds` | number | `20` | no | >= 0 |
 | `target_service_level` | number | `80` | no | after percent conversion, strictly between 0 and 1 |
 | `shrinkage` | number | `30` | no | after percent conversion, >= 0 and < 1 |
 | `max_occupancy` | number | `85` | no | 1-100; the most of an agent's time that may go to calls, in percent. 85-90 is typical; `100` means no cap |
 | `max_agents` | integer | `1000` | no | 1-10,000; neither raw nor scheduled staffing may exceed it |
 | `include_forecast_rows` | boolean | `true` | no | controls whether full forecast rows are returned |
+| `forecast_start` | `YYYY-MM-DD` or omitted | day after the history | no | First day to return when later than the day after the history (at most 366 days after). Makes `forecast_days` literal |
+| `horizon` | `1w`, `1m`, `3m`, `6m`, `12m`, `24m` or omitted | omitted | no | Preset for 7, 30, 91, 182, 365 or 730 days. Overrides `forecast_days` and makes it literal (365 is 365 days, never the automatic period) |
+| `history_from`, `history_to` | `YYYY-MM-DD` or omitted | omitted | no | The window the records are complete for (inclusive). Records outside it are ignored; a day inside it with no records is a day with no calls, not an export gap, including days after the last call up to `history_to` |
+| `as_of` | `YYYY-MM-DD` or omitted | omitted | no | The day the data was taken: records on or after it are ignored (a live feed's partial last day). Same as `history_to` the day before |
+| `trend_blend` | `auto` or `off` | `auto` | no | `auto` blends long-history seasonality with the last 3 months, month and week by how far ahead each day is (needs 28+ days); `off` keeps the 4.x single recent-level calibration |
+| `blend_by` | `days_ahead` or `requested_horizon` | `days_ahead` | no | `days_ahead`: each day uses the weights for its own distance, so a day gets the same number whichever horizon was asked. `requested_horizon`: one set of weights for all of `forecast_days` |
 
 Both `80` and `0.80` are accepted as an 80% service-level target. Likewise `30` and `0.30` represent 30% shrinkage. Values greater than 1 are divided by 100; values at or below 1 are interpreted as fractions. Exactly `1` means 100% and is rejected for both settings. Send numeric form values without a `%` suffix.
 
@@ -98,6 +104,38 @@ The dashboard exposes only file selection, target answer seconds (default `20`),
 
 The table's display interval defaults to 1 hour and can be changed to 0.5, 1, 2, 4, or 8 hours. This groups returned rows; it does not change the forecast request or rerun Erlang C.
 
+## Re-running the forecast: window, horizon and recent trend
+
+A forecast can be re-run as often as the caller likes (ciap-api re-runs it weekly) on all history to date. The request describes the window explicitly:
+
+```text
+history_from=2025-01-01 history_to=2026-12-07 forecast_start=2026-12-08 horizon=6m trend_blend=auto
+```
+
+- `history_to` (or `as_of`, the day after) is the last **complete** day. The service never guesses it from the last call, so a quiet weekend at the end is data, not a gap.
+- `forecast_start` is the first day returned; with `horizon` (or any `forecast_start`) `forecast_days` counts literally from it. The models still run on from the end of the data, so the days between are dropped. A warning appears when the start is more than 7 days after the data ends.
+- `horizon` also sets the blend: with `blend_by=days_ahead` (default) every forecast day uses the weights for its own distance from the end of the data.
+
+Weights (seasonality / last 3 months / last month / last week) by days ahead, interpolated between these in log days:
+
+| Days ahead | Seasonality | 3 months | Month | Week |
+|---:|---:|---:|---:|---:|
+| 7 (1 week) | 10% | 20% | 30% | 40% |
+| 30 (1 month) | 20% | 25% | 35% | 20% |
+| 91 (3 months) | 40% | 30% | 20% | 10% |
+| 182 (6 months) | 60% | 25% | 10% | 5% |
+| 365 (12 months) | 80% | 15% | 5% | 0% |
+| 730 (24 months) | 90% | 10% | 0% | 0% |
+
+A window holding few calls gives part of its weight back to seasonality (shrinkage by its sampling noise); the total adjustment is capped at +/-50%.
+
+The response adds:
+
+- `trend_blend`: `mode`, `blend_by`, the three window ratios (actual calls over baseline calls), the weights and adjustment at 1 week, 1 month and so on, `level_change` (date, step %, evidence) when a lasting step was detected and the baseline re-based, `growth_slope_per_30_days_percent` when a significant steady trend was found. `mode` is `off` (disabled) or `not_applicable` (under 28 days) when no blend ran.
+- `data_sufficiency`: `level` (`tiny`, `short`, `ok`, `full`), the history used, whether a yearly pattern was learned, and a plain message.
+- `warnings`: late start, duplicates removed, a forecast far longer than its history, days beyond 12 months repeating the same yearly pattern, a detected level change.
+- Each forecast row has `baseline_calls`: the expectation from long-history seasonality alone. `expected_calls` is what staffing uses.
+
 ## Forecast dates and automatic duration
 
 With forecast_days omitted or set to 365, the inclusive span from the earliest to latest valid input timestamp determines the prediction period:
@@ -113,7 +151,7 @@ Days between the first and last valid records count toward this span even when n
 
 August 1-31, 2026 data returns September 1-30, 2026: days=30 and 1,440 half-hour intervals. A 28-day span ending mid-August also returns September. Annual forecasts include 366 days when the next calendar year is a leap year.
 
-A non-default forecast_days value requests that many days immediately after the latest historical day, except inputs spanning fewer than seven days always predict one day. Both days and parameters.forecast_days report the effective output duration. output_year is the first forecast date's year.
+A non-default forecast_days value requests that many days immediately after the latest historical day, except inputs spanning fewer than seven days always predict one day. With `forecast_start`, `horizon` or `history_*` fields the period is explicit: `forecast_days` is literal (365 means 365 days) and a history under 7 days with more than one day requested is refused. Both days and parameters.forecast_days report the effective output duration. output_year is the first forecast date's year.
 
 ## CDR file schema
 

@@ -30,6 +30,7 @@ FORECAST_COLUMNS = [
     "probability_waiting_percent",
     "occupancy_percent",
     "asa_seconds",
+    "baseline_calls",
 ]
 
 SHIFT_DEFINITIONS = [

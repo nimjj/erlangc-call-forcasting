@@ -13,6 +13,7 @@ from app.config import (
     MAX_AGENT_COUNT,
 )
 from app.core.forecasting.backtest import run_backtest
+from app.core.forecasting.blend import HORIZON_PRESETS
 from app.logger import logger
 from app.workers.compute import busy, compute, release_slot, reserve_slot
 from app.workers.task_manager import task_manager
@@ -42,6 +43,39 @@ def _check_forecast_start(value: str | None) -> str | None:
         return date.fromisoformat(value.strip()).isoformat()
     except ValueError:
         raise HTTPException(status_code=400, detail="forecast_start must be a date like 2026-12-01.") from None
+
+
+def _check_date(value: str | None, name: str) -> str | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{name} must be a date like 2026-12-01.") from None
+
+
+def _window_options(
+    forecast_days: int, horizon: str | None, history_from: str | None, history_to: str | None, as_of: str | None,
+) -> dict:
+    """Validated window options for the worker. ``horizon`` (1w, 1m, 3m, 6m, 12m, 24m) sets forecast_days and makes it literal."""
+    literal = False
+    if horizon is not None and horizon.strip():
+        key = horizon.strip().lower()
+        if key not in HORIZON_PRESETS:
+            raise HTTPException(status_code=400, detail=f"horizon must be one of {', '.join(HORIZON_PRESETS)}.")
+        forecast_days, literal = HORIZON_PRESETS[key], True
+    if forecast_days < 1 or forecast_days > MAX_FORECAST_DAYS:
+        raise HTTPException(status_code=400, detail=f"forecast_days must be between 1 and {MAX_FORECAST_DAYS}.")
+    options = {
+        "forecast_days": forecast_days,
+        "literal_days": literal,
+        "history_from": _check_date(history_from, "history_from"),
+        "history_to": _check_date(history_to, "history_to"),
+        "as_of": _check_date(as_of, "as_of"),
+    }
+    if options["history_from"] and options["history_to"] and options["history_to"] < options["history_from"]:
+        raise HTTPException(status_code=400, detail="history_to must not be before history_from.")
+    return options
 
 
 def _check_percentages(shrinkage: float) -> None:
@@ -83,7 +117,7 @@ def _unexpected(what: str, exc: Exception) -> HTTPException:
 async def stl_forecast(
     files: Annotated[list[UploadFile], File(description="One or more CDR CSV files with at least one day of valid records")],
     interval_minutes: Annotated[int, Form()] = 30,
-    forecast_days: Annotated[int, Form(description="365 selects automatic duration: 1-6 historical days -> next day; 7-27 -> next 7 days; 28 days to under 12 months -> next calendar month; 12+ months -> next calendar year. Other values override, except histories under 7 days always predict one day.")] = 365,
+    forecast_days: Annotated[int, Form(description="365 selects automatic duration when neither forecast_start nor horizon is given: 1-6 historical days -> next day; 7-27 -> next 7 days; 28 days to under 12 months -> next calendar month; 12+ months -> next calendar year. Other values (and any value with forecast_start or horizon) are literal days, except histories under 7 days always predict one day.")] = 365,
     seasonal_period: Annotated[int | None, Form(description="STL cycle length in intervals; omitted or zero defaults to one week. At least 2. Fewer than two cycles uses rolling-profile fallback.")] = None,
     trend_lookback_days: Annotated[int, Form(description="Recent days of the STL trend used for linear extrapolation; at least 7, limited to available history. Not used by rolling-profile fallback.")] = 90,
     annual_seasonality: Annotated[Literal["auto", "off"], Form(description="auto uses the daily model with annual seasonality and US holidays when history spans at least 365 days; off keeps the interval-level weekly STL.")] = "auto",
@@ -94,11 +128,16 @@ async def stl_forecast(
     max_agents: Annotated[int, Form(ge=1, le=MAX_AGENT_COUNT)] = 1000,
     include_forecast_rows: Annotated[bool, Form()] = True,
     forecast_start: Annotated[str | None, Form(description="First day to forecast (YYYY-MM-DD), e.g. tomorrow for an upload that ends weeks ago. Used when later than the day after the history's last day; forecast_days then counts from it. At most 366 days after the history. Omitted: the day after the history.")] = None,
+    horizon: Annotated[Literal["1w", "1m", "3m", "6m", "12m", "24m"] | None, Form(description="Forecast length preset: 7, 30, 91, 182, 365 or 730 days. Overrides forecast_days and makes it literal (365 means 365 days, never the automatic period). The recent-trend weights follow how far ahead each day is.")] = None,
+    history_from: Annotated[str | None, Form(description="First day (YYYY-MM-DD) the records are complete for; earlier records are ignored.")] = None,
+    history_to: Annotated[str | None, Form(description="Last day (YYYY-MM-DD, inclusive) the records are complete for. Days in the window with no records are days with no calls, not export gaps; later records are ignored.")] = None,
+    as_of: Annotated[str | None, Form(description="The day the data was taken (YYYY-MM-DD): records on or after it are ignored (a live feed's partial last day). Same as history_to the day before.")] = None,
+    trend_blend: Annotated[Literal["auto", "off"], Form(description="auto blends long-history seasonality with the last 3 months, month and week by how far ahead each day is (needs 28+ days); off keeps the original single recent-level calibration.")] = "auto",
+    blend_by: Annotated[Literal["days_ahead", "requested_horizon"], Form(description="days_ahead: every day uses the weights for its own distance (a day gets the same number whichever horizon was asked). requested_horizon: one set of weights for the whole forecast_days.")] = "days_ahead",
 ) -> dict:
     _check_uploads(files)
     _check_percentages(shrinkage)
-    if forecast_days < 1 or forecast_days > MAX_FORECAST_DAYS:
-        raise HTTPException(status_code=400, detail=f"forecast_days must be between 1 and {MAX_FORECAST_DAYS}.")
+    window = _window_options(forecast_days, horizon, history_from, history_to, as_of)
     forecast_start = _check_forecast_start(forecast_start)
 
     try:
@@ -109,7 +148,6 @@ async def stl_forecast(
                 file_paths=paths,
                 filenames=filenames,
                 interval_minutes=interval_minutes,
-                forecast_days=forecast_days,
                 seasonal_period=seasonal_period,
                 trend_lookback_days=trend_lookback_days,
                 annual_seasonality=annual_seasonality,
@@ -120,6 +158,9 @@ async def stl_forecast(
                 max_agents=max_agents,
                 include_forecast_rows=include_forecast_rows,
                 forecast_start=forecast_start,
+                trend_blend=trend_blend,
+                blend_by=blend_by,
+                **window,
             )
     except HTTPException:
         raise
@@ -132,7 +173,7 @@ async def stl_forecast(
 async def stl_forecast_async(
     files: Annotated[list[UploadFile], File(description="One or more CDR CSV files with at least one day of valid records")],
     interval_minutes: Annotated[int, Form()] = 30,
-    forecast_days: Annotated[int, Form(description="365 selects automatic duration: 1-6 historical days -> next day; 7-27 -> next 7 days; 28 days to under 12 months -> next calendar month; 12+ months -> next calendar year. Other values override, except histories under 7 days always predict one day.")] = 365,
+    forecast_days: Annotated[int, Form(description="365 selects automatic duration when neither forecast_start nor horizon is given: 1-6 historical days -> next day; 7-27 -> next 7 days; 28 days to under 12 months -> next calendar month; 12+ months -> next calendar year. Other values (and any value with forecast_start or horizon) are literal days, except histories under 7 days always predict one day.")] = 365,
     seasonal_period: Annotated[int | None, Form(description="STL cycle length in intervals; omitted or zero defaults to one week. At least 2. Fewer than two cycles uses rolling-profile fallback.")] = None,
     trend_lookback_days: Annotated[int, Form(description="Recent days of the STL trend used for linear extrapolation; at least 7, limited to available history. Not used by rolling-profile fallback.")] = 90,
     annual_seasonality: Annotated[Literal["auto", "off"], Form(description="auto uses the daily model with annual seasonality and US holidays when history spans at least 365 days; off keeps the interval-level weekly STL.")] = "auto",
@@ -143,6 +184,12 @@ async def stl_forecast_async(
     max_agents: Annotated[int, Form(ge=1, le=MAX_AGENT_COUNT)] = 1000,
     include_forecast_rows: Annotated[bool, Form()] = True,
     forecast_start: Annotated[str | None, Form(description="First day to forecast (YYYY-MM-DD), e.g. tomorrow for an upload that ends weeks ago. Used when later than the day after the history's last day; forecast_days then counts from it. At most 366 days after the history. Omitted: the day after the history.")] = None,
+    horizon: Annotated[Literal["1w", "1m", "3m", "6m", "12m", "24m"] | None, Form(description="Forecast length preset: 7, 30, 91, 182, 365 or 730 days. Overrides forecast_days and makes it literal (365 means 365 days, never the automatic period). The recent-trend weights follow how far ahead each day is.")] = None,
+    history_from: Annotated[str | None, Form(description="First day (YYYY-MM-DD) the records are complete for; earlier records are ignored.")] = None,
+    history_to: Annotated[str | None, Form(description="Last day (YYYY-MM-DD, inclusive) the records are complete for. Days in the window with no records are days with no calls, not export gaps; later records are ignored.")] = None,
+    as_of: Annotated[str | None, Form(description="The day the data was taken (YYYY-MM-DD): records on or after it are ignored (a live feed's partial last day). Same as history_to the day before.")] = None,
+    trend_blend: Annotated[Literal["auto", "off"], Form(description="auto blends long-history seasonality with the last 3 months, month and week by how far ahead each day is (needs 28+ days); off keeps the original single recent-level calibration.")] = "auto",
+    blend_by: Annotated[Literal["days_ahead", "requested_horizon"], Form(description="days_ahead: every day uses the weights for its own distance (a day gets the same number whichever horizon was asked). requested_horizon: one set of weights for the whole forecast_days.")] = "days_ahead",
 ) -> dict:
     """
     Non-blocking Asynchronous Endpoint.
@@ -152,8 +199,7 @@ async def stl_forecast_async(
     """
     _check_uploads(files)
     _check_percentages(shrinkage)
-    if forecast_days < 1 or forecast_days > MAX_FORECAST_DAYS:
-        raise HTTPException(status_code=400, detail=f"forecast_days must be between 1 and {MAX_FORECAST_DAYS}.")
+    window = _window_options(forecast_days, horizon, history_from, history_to, as_of)
     forecast_start = _check_forecast_start(forecast_start)
     # The slot is held until the job finishes (released by the worker), so queued jobs are bounded too.
     if not reserve_slot():
@@ -170,7 +216,6 @@ async def stl_forecast_async(
             file_paths=paths,
             filenames=filenames,
             interval_minutes=interval_minutes,
-            forecast_days=forecast_days,
             seasonal_period=seasonal_period,
             trend_lookback_days=trend_lookback_days,
             annual_seasonality=annual_seasonality,
@@ -181,6 +226,9 @@ async def stl_forecast_async(
             max_agents=max_agents,
             include_forecast_rows=include_forecast_rows,
             forecast_start=forecast_start,
+            trend_blend=trend_blend,
+            blend_by=blend_by,
+            **window,
         )
         return {
             "status": "queued",

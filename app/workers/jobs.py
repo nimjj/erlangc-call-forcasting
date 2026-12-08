@@ -28,6 +28,12 @@ def build_forecast_response(
     include_forecast_rows: bool,
     annual_seasonality: str = "auto",
     forecast_start: str | None = None,
+    history_from: str | None = None,
+    history_to: str | None = None,
+    as_of: str | None = None,
+    literal_days: bool = False,
+    trend_blend: str = "auto",
+    blend_by: str = "days_ahead",
 ) -> dict:
     """The /stl-forecast response. Top level so it can run in a worker process."""
     forecast, summary = build_stl_forecast(
@@ -44,6 +50,12 @@ def build_forecast_response(
         max_occupancy=max_occupancy,
         max_agents=max_agents,
         forecast_start=pd.Timestamp(forecast_start) if forecast_start else None,
+        history_from=pd.Timestamp(history_from) if history_from else None,
+        history_to=pd.Timestamp(history_to) if history_to else None,
+        as_of=pd.Timestamp(as_of) if as_of else None,
+        literal_days=literal_days,
+        trend_blend=trend_blend,
+        blend_by=blend_by,
     )
     response = {
         **summary,
@@ -54,6 +66,11 @@ def build_forecast_response(
             "trend_lookback_days": trend_lookback_days,
             "annual_seasonality": annual_seasonality,
             "forecast_start": summary["decomposition_summary"]["prediction_start"][:10],
+            "history_from": history_from,
+            "history_to": history_to,
+            "as_of": as_of,
+            "trend_blend": trend_blend,
+            "blend_by": blend_by,
             "target_seconds": target_seconds,
             "target_service_level_percent": target_service_level,
             "shrinkage_percent": shrinkage,

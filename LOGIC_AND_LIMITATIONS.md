@@ -33,10 +33,11 @@ Only **answered** calls with a talk time between 1 second and 4 hours are used. 
 | History available | Model | `decomposition_summary.model_variant` |
 |---|---|---|
 | Less than 14 days | Rolling profile: average the matching earlier days | (method is `ROLLING_PROFILE`) |
-| 14 to 364 days | Weekly STL on every half-hour: trend plus a repeating weekly pattern | `interval_stl_weekly` |
-| 365 days or more (default) | Daily model with a yearly curve and US holidays | `daily_stl_annual` |
+| 14 to 27 days | Weekly STL on every half-hour: trend plus a repeating weekly pattern | `interval_stl_weekly` |
+| 28 to 364 days | Daily model without a yearly curve (weekday shape, holidays, an all-history level blended with recent trend) | `daily_stl_weekly` |
+| 365 days or more (default) | Daily model with a yearly curve, US holidays and the recent-trend blend | `daily_stl_annual` |
 
-The response always says which one ran. `annual_seasonality=off` forces the weekly model.
+The response always says which one ran. `annual_seasonality=off`, or `trend_blend=off`, keeps the weekly interval model for 14 to 364 days (and the 4.x calculation for the yearly one).
 
 ### 2.3 The yearly model in plain English
 
@@ -48,7 +49,7 @@ expected calls on a day  =  level  ×  weekday factor  ×  time-of-year factor  
 
 - **Weekday factor.** Mondays to Fridays are busy, weekends are very quiet. It is learned with STL (a robust method that splits a series into trend, repeating pattern and leftovers), after replacing holidays and unusual days with typical values so they do not distort the pattern.
 - **Time-of-year factor.** A smooth yearly curve (three waves with two or more years of history, two with less), fitted together with a trend that may bend once per year. Fitting both together stops a quiet season from being mistaken for a decline.
-- **Level and trend.** The recent level, with a slope that fades quickly (it loses 40% of its strength each week, so it flattens within about a month instead of running away over a year). The level is then scaled so the model reproduces the call total of the last 28 days.
+- **Level and trend.** The long-history level (the average over the last year, seasonality removed), blended with how busy the last 3 months, month and week were, by how far ahead each day is (section 2.5). With `trend_blend=off` this is the 4.x calculation instead: the recent level with a slope that fades quickly (it loses 40% of its strength each week) scaled to the call total of the last 28 days.
 - **Holiday factor.** US federal holidays, plus Thanksgiving eve and the day after, Christmas Eve and New Year's Eve. Each holiday's effect is learned from how that holiday behaved in the uploaded history (its volume compared with a normal day). A holiday the history never shows is not adjusted at all. The model knows the date of each holiday but not how your centre treats it, so it does not guess: a normal Christmas in the history gives a normal Christmas in the forecast, and a dip in the history gives a dip.
 - **Splitting the day.** The daily total is divided across half-hours using that weekday's typical shape over the last 26 weeks, and rounded to whole calls that add up to the daily total.
 
@@ -68,6 +69,38 @@ With the default `forecast_days=365`, the period depends on how much history the
 | 12 months or more | next full calendar year (starting 1 January) |
 
 Any other `forecast_days` forecasts that many days starting right after the last record.
+
+### 2.5 Recent trend and re-running the forecast
+
+The platform collects calls continuously, so the forecast is meant to be re-run (even weekly) on all history to date. Each run decides how much to trust the long history (seasonality) and how much to trust recent weeks, **depending on how far ahead each day is**:
+
+```text
+forecast(day) = baseline(day) × exp( w3m × ln r3m  +  w1m × ln r1m  +  w1w × ln r1w )
+```
+
+`baseline` is the model above (weekday × time of year × holiday × long-history level). `r` is how busy the last 3 months, month and week were compared with what the baseline expected for those same days (so a seasonal peak is not mistaken for a trend). The weights, and what is left over for seasonality (ratio 1), add up to 100% and depend on how many days ahead the day is:
+
+| Days ahead | Seasonality | Last 3 months | Last month | Last week |
+|---:|---:|---:|---:|---:|
+| 7 | 10% | 20% | 30% | 40% |
+| 30 | 20% | 25% | 35% | 20% |
+| 91 | 40% | 30% | 20% | 10% |
+| 182 | 60% | 25% | 10% | 5% |
+| 365 | 80% | 15% | 5% | 0% |
+| 730 | 90% | 10% | 0% | 0% |
+
+These are design choices, not fitted values: they have not been tuned on real history (see L16) and are constants at the top of `blend.py`. Safeguards:
+
+- **Noise.** A window with few calls is mostly noise, so it gives part of its weight back to seasonality. A week on a 5-calls-a-day queue counts for little; a week on a 100-calls-a-day queue nearly in full.
+- **Cap.** The total adjustment is limited to +/-50%.
+- **Complete days.** The data must end on the last complete day (`history_to` or `as_of`); a half-day at the end would look like a collapse.
+- **Level changes.** If the weekly ratio has moved by about 10% or more for at least 3 weeks, by at least 4 standard errors, with every week on the new side, it is a lasting step, not a spike: the baseline level is re-based to the new level (fully for the next 6 months, fading to 60% by 24 months; under a year of history, where a season cannot be told from a change, it fades to nothing by 6 months) and the windows are cut at the change date. One-off spikes and holiday weeks are not adopted.
+- **Steady growth.** A significant trend in the last 91 days (shrunk by its significance) is continued for a few weeks, damped, and only as far as the forecast leans on recent data.
+- **Same number for the same day.** With the default `blend_by=days_ahead` a given date has the same forecast whichever horizon was asked; a 12-month forecast is trend-led in its first weeks and seasonal later.
+
+Measured on synthetic queues with a known truth (60 weekday calls a day, 18 months of history, 27 weekly re-runs forecasting 91 days; `tools/trend_scenarios.py --rolling`): average 91-day bias and (worst week) for the old single recent-level calibration versus the blend: stable +1.3% (+10.7%) vs +0.4% (-5.7%); a +30% step +3.4% (+10.2%) vs -0.1% (-5.1%); a +6%-a-month ramp -7.9% (-12.5%) vs **-15.3% (-20.8%)**. The same days moved 2.5% (up to 7.7%) week to week before and 2.2% (up to 5.9%) with the blend. So the blend is steadier and unbiased on level and step changes, and worse on a sustained ramp, which it under-follows because the slope is below the noise on a queue this size (limitation L11). A growing queue is the case to watch.
+
+What it cannot do: tell a trend from a season in under a year of history, learn growth that is below the noise (a 6%-a-month ramp on 60 calls a day is only partly detectable), or predict a change before it happens. Re-running often is what keeps the error small. Read `trend_blend`, `warnings` and `data_sufficiency` in the response.
 
 ## 3. From calls to agents (Erlang C, simplified)
 
@@ -189,11 +222,15 @@ Coverage by type, current default: night 98%, morning 95%, evening 88%; weekdays
 | # | Limitation | What it means | What to do |
 |---|---|---|---|
 | L10 | One-off events are not predicted | Event days were about 32% too low in the test | Provide known events by raising coverage manually |
-| L11 | Trend fades quickly (flat within about a month) | Strong, lasting growth or decline is missed until the next refit | Refit regularly with fresh data |
+| L11 | Steady growth is only partly followed | Growth is continued damped and only when significant; a 6%-a-month ramp was under-forecast by about 15% over 91 days (with weekly re-runs; 4.x: about 8%) | Re-run weekly; watch `trend_blend.growth_slope_per_30_days_percent` |
 | L12 | Holiday effects come from the history alone | A holiday seen once is forecast as it behaved that once; one never seen is not adjusted, so a closure the history does not show is missed | Review holiday days by hand; add history that covers them |
 | L13 | Weekends are poorly forecast (65% daily error) | Few calls, but the percentage is large | The weekend minimum covers this |
 | L14 | Timestamps carry no time zone | Daylight-saving changes and exports from different zones are not handled | Export in one local time zone |
-| L15 | Missing dates are read as zero calls | A skipped export looks like a day without demand | Check uploads cover the full period |
+| L15 | Missing dates are read as gaps, or as zero calls inside a declared window | Without `history_from`/`history_to` a day with no records is filled from neighbouring weeks (an empty weekend looked like a weekday); with them it is a real zero, so an outage inside the window is learned as a quiet day | Send the window from a complete source (ciap-api does); check exports cover the full period |
+| L16 | The blend weights are design choices, not fitted | Real queues may need different weights | Keep `trend_blend` visible; tune with `tools/trend_scenarios.py` and `/cdr/backtest` as real history accumulates |
+| L17 | Under a year of history a season looks like a trend | A rising spring can be read as a lasting step | The change fades out by 6 months there, and `warnings` says the forecast is longer than the history |
+| L18 | A detected change could be a temporary campaign | It is carried forward (fading) as if it lasts | Re-run weekly: the next run sees the end of it |
+| L19 | Year 2 of a 24-month forecast repeats year 1 | The two years differ by 0.0% | Treat days beyond 12 months as low confidence (there is a warning) |
 
 ### Scheduling
 

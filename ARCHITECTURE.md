@@ -102,7 +102,9 @@ Why one worker: background jobs and their results live in the memory of the proc
 | Module | Role |
 |---|---|
 | `stl.py` | `build_stl_forecast` is the entry point for all forecasts: reads and cleans the files, builds the interval history, chooses the model, estimates AHT per slot, runs Erlang C and assembles the response. Also holds the weekly interval STL and the rolling-profile fallback |
-| `annual.py` | `predict_annual`: daily model with weekly STL, yearly Fourier curve, damped trend, level calibration, holiday multipliers and intraday split. Tunable constants are at the top of the file |
+| `annual.py` | `predict_annual`: daily model with weekly STL, yearly Fourier curve (none under a year of history), holiday multipliers and intraday split. With the blend on, the long-history level plus `blend.py`'s adjustment; with `trend_blend=off` the 4.x damped trend and 28-day level calibration. Tunable constants are at the top of the file |
+| `blend.py` | Weights by days ahead (1 week to 24 months), the last 3 months / month / week ratios, noise guard, cap, re-basing after a level change, diagnostics (`trend_blend`) |
+| `trend.py` | Level-change detection (weekly ratio steps, at least 3 weeks, 4 standard errors) and the steady-growth slope |
 | `calendar.py` | `us_holidays` and the holiday classes (closure, reduced, pre-holiday peak, normal) |
 | `backtest.py` | `run_backtest`: trains before a split date, forecasts the rest, scores against the real calls and two naive baselines |
 | `aggregates.py` | `build_dashboard_aggregates`: monthly, daily, weekday and time-of-day summaries for charts |
@@ -220,7 +222,7 @@ Handle time can be `HH:MM:SS` or a form such as `00d 00h 11m 09s`. Every row wit
 
 ### 6.2 Forecast rows
 
-Each row of `forecast` has: `interval_start` (`YYYY-MM-DDTHH:MM:SS`, no time zone), `date`, `day_of_year`, `month`, `day`, `weekday` (0 = Monday), `weekday_name`, `hour`, `minute`, `call_volume`, `aht_seconds`, `traffic_erlangs`, `raw_agents`, `scheduled_agents`, `service_level_percent`, `probability_waiting_percent`, `occupancy_percent`, `asa_seconds`.
+Each row of `forecast` has: `interval_start` (`YYYY-MM-DDTHH:MM:SS`, no time zone), `date`, `day_of_year`, `month`, `day`, `weekday` (0 = Monday), `weekday_name`, `hour`, `minute`, `call_volume`, `expected_calls`, `baseline_calls`, `aht_seconds`, `traffic_erlangs`, `raw_agents`, `scheduled_agents`, `service_level_percent`, `probability_waiting_percent`, `occupancy_percent`, `asa_seconds`.
 
 The schedule endpoint needs `interval_start`, `call_volume`, `aht_seconds` and `scheduled_agents` from these rows.
 
@@ -231,7 +233,7 @@ Interactive documentation is served at `/docs` (Swagger) and `/redoc`; the schem
 | Method | Route | Purpose |
 |---|---|---|
 | `GET` | `/` | Small JSON service message and link to `/docs` |
-| `GET` | `/health` | `{"status":"healthy","version":"4.4.0"}` |
+| `GET` | `/health` | `{"status":"healthy","version":"5.0.0"}` |
 | `POST` | `/api/v1/cdr/stl-forecast` | Forecast and staffing, returned directly |
 | `POST` | `/api/v1/cdr/stl-forecast/async` | Same, as a background job |
 | `GET` | `/api/v1/jobs/{job_id}` | Job status, progress and, when done, the result |

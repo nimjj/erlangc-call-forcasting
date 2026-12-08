@@ -10,7 +10,8 @@ from statsmodels.tsa.seasonal import STL
 from app.config import MAX_FORECAST_ROWS, MAX_HISTORY_DAYS, MAX_HISTORY_INTERVALS
 from app.core.constants import FORECAST_COLUMNS
 from app.core.forecasting.aggregates import weighted_kpis
-from app.core.forecasting.annual import MIN_ANNUAL_HISTORY_DAYS, predict_annual
+from app.core.forecasting.annual import MIN_ANNUAL_HISTORY_DAYS, MIN_DAILY_HISTORY_DAYS, predict_annual
+from app.core.forecasting.blend import BlendConfig
 from app.core.ingestion.reader import read_cdr_csv
 from app.core.ingestion.cleaner import preprocess_cdr, clean_percent
 from app.core.ingestion.interval import build_cdr_intervals
@@ -181,10 +182,18 @@ MAX_FORECAST_LEAD_DAYS = 366
 
 
 def _forecast_window(
-    actual_days: Sequence, requested_days: int, explicit: bool = False,
+    actual_days: Sequence, requested_days: int, explicit: bool = False, data_end: pd.Timestamp | None = None,
 ) -> tuple[pd.Timestamp, int]:
+    """First forecast day and number of days.
+
+    ``explicit``: ``requested_days`` is literal and the forecast starts the day after the data (365 is then a year of
+    days, not the automatic period). ``data_end``: the last day the data covers when it runs past the last call
+    (days with no calls at the end of a declared history window).
+    """
     first = pd.Timestamp(min(actual_days)).normalize()
     last = pd.Timestamp(max(actual_days)).normalize()
+    if data_end is not None:
+        last = max(last, pd.Timestamp(data_end).normalize())
     next_day = last + pd.Timedelta(days=1)
     history_days = (next_day - first).days
     if explicit:
@@ -220,12 +229,28 @@ def build_stl_forecast(
     history_end: Optional[pd.Timestamp] = None,
     annual_seasonality: str = "auto",
     forecast_start: Optional[pd.Timestamp] = None,
+    history_from: Optional[pd.Timestamp] = None,
+    history_to: Optional[pd.Timestamp] = None,
+    as_of: Optional[pd.Timestamp] = None,
+    literal_days: bool = False,
+    trend_blend: str = "auto",
+    blend_by: str = "days_ahead",
 ) -> tuple[pd.DataFrame, dict]:
     """
     ``forecast_start``: the first day to return, when it is later than the day after the history's last day (an upload
     that ends weeks ago, forecast from tomorrow). ``forecast_days`` then counts from it; the models still run on from
     the history's end so trend and seasonality stay continuous, and the days in between are dropped. Earlier or
-    omitted: the forecast starts the day after the history, as before.
+    omitted: the forecast starts the day after the history, as before. Giving ``forecast_start`` (or ``literal_days``)
+    also makes ``forecast_days`` literal: 365 means 365 days, not the automatic period.
+
+    ``history_from`` / ``history_to`` (inclusive days) declare the window the records are complete for. Records outside
+    it are ignored, and a day inside it with no records is a day with no calls (not an export gap), including days at
+    the end after the last call. ``as_of`` is the day the data was taken: records on or after it are ignored (a live
+    feed's partial last day), the same as ``history_to`` = the day before.
+
+    ``trend_blend``: "auto" blends the long-history seasonal view with recent trend by how far ahead each day is
+    (blend.py), "off" keeps the original single recent-level calibration. ``blend_by``: "days_ahead" weighs each day
+    by its own distance, "requested_horizon" uses one set of weights for ``forecast_days``.
     """
     if not file_paths:
         raise ValueError("Upload at least one CDR dataset with one or more days of valid records.")
@@ -244,6 +269,21 @@ def build_stl_forecast(
     annual_seasonality = str(annual_seasonality).strip().casefold()
     if annual_seasonality not in {"auto", "off"}:
         raise ValueError("annual_seasonality must be 'auto' or 'off'.")
+    trend_blend = str(trend_blend).strip().casefold()
+    if trend_blend not in {"auto", "off"}:
+        raise ValueError("trend_blend must be 'auto' or 'off'.")
+    blend_by = str(blend_by).strip().casefold()
+    if blend_by not in {"days_ahead", "requested_horizon"}:
+        raise ValueError("blend_by must be 'days_ahead' or 'requested_horizon'.")
+    window_from = pd.Timestamp(history_from).normalize() if history_from is not None else None
+    window_to = pd.Timestamp(history_to).normalize() if history_to is not None else None
+    if as_of is not None:
+        day_before = pd.Timestamp(as_of).normalize() - pd.Timedelta(days=1)
+        window_to = day_before if window_to is None else min(window_to, day_before)
+    if window_from is not None and window_to is not None and window_to < window_from:
+        raise ValueError("history_to must not be before history_from.")
+    windowed = window_from is not None or window_to is not None
+    warnings: list[str] = []
 
     intervals_per_day = 1440 // interval_minutes
     resolved_period = int(seasonal_period or intervals_per_day * 7)
@@ -255,6 +295,7 @@ def build_stl_forecast(
     historical_years: set[int] = set()
     total_files = len(file_paths)
 
+    cleaned: list[tuple[str, int, pd.DataFrame]] = []
     for index, path in enumerate(file_paths):
         filename = filenames[index] if filenames else Path(path).name
         if progress_callback:
@@ -269,7 +310,38 @@ def build_stl_forecast(
             clean = clean.loc[clean["call_datetime"] < pd.Timestamp(history_end)]
         if clean.empty:
             raise ValueError(f"No valid Answered records found in {filename}.")
+        cleaned.append((filename, raw_count, clean))
 
+    # Files that overlap (an export re-run over the same days) must not count a call twice. Rows identical in call
+    # id, time, duration and both numbers are the same call; legs of one call differ in at least one of them.
+    duplicates_removed = 0
+    if len(cleaned) > 1:
+        stacked = pd.concat(
+            [frame.assign(_file=position) for position, (_, _, frame) in enumerate(cleaned)], ignore_index=True,
+        )
+        key = ["unique_id", "call_datetime", "duration_seconds", "source", "destination"]
+        unique = stacked.drop_duplicates(subset=key, keep="first")
+        duplicates_removed = int(len(stacked) - len(unique))
+        if duplicates_removed:
+            cleaned = [
+                (name, raw, unique.loc[unique["_file"] == position].drop(columns="_file"))
+                for position, (name, raw, _) in enumerate(cleaned)
+            ]
+            warnings.append(
+                f"{duplicates_removed:,} duplicate call records (the same call in overlapping files) were counted once."
+            )
+
+    outside_window = 0
+    for filename, raw_count, clean in cleaned:
+        if windowed:
+            before = len(clean)
+            if window_from is not None:
+                clean = clean.loc[clean["call_datetime"] >= window_from]
+            if window_to is not None:
+                clean = clean.loc[clean["call_datetime"] < window_to + pd.Timedelta(days=1)]
+            outside_window += before - len(clean)
+        if clean.empty:
+            continue  # nothing inside the window, or every row was a duplicate of an earlier file's
         historical_years.update(clean["call_datetime"].dt.year.astype(int).unique().tolist())
         intervals = build_cdr_intervals(clean, interval_minutes=interval_minutes)
         intervals = intervals.rename(columns={"call_datetime": "interval_start"})
@@ -286,6 +358,8 @@ def build_stl_forecast(
             "first_call": clean["call_datetime"].min().isoformat(),
             "last_call": clean["call_datetime"].max().isoformat(),
         })
+    if not interval_frames:
+        raise ValueError("No valid Answered records fall inside the history window.")
 
     if progress_callback:
         progress_callback(45, "Combining available records and preparing the forecast...")
@@ -304,8 +378,20 @@ def build_stl_forecast(
         raise ValueError("At least one day of valid records is required for prediction.")
 
     actual_days = sorted(historical["interval_start"].dt.normalize().unique())
+    # A declared window runs to its end even when the last calls were earlier: those days had no calls.
+    data_end = window_to if window_to is not None else None
+    if data_end is not None and data_end < pd.Timestamp(actual_days[-1]):
+        data_end = None
+    last_data_day = pd.Timestamp(data_end if data_end is not None else actual_days[-1])
+    span_days = (last_data_day - pd.Timestamp(actual_days[0])).days + 1
+    explicit = history_end is not None or forecast_start is not None or literal_days
+    if explicit and history_end is None and span_days < 7 and forecast_days > 1:
+        raise ValueError(
+            f"The data spans {span_days} day(s). A forecast of more than one day needs at least 7 days of history "
+            f"(the weekday pattern), so ask for one day or give more history."
+        )
     # Backtests set history_end and need the exact held-out horizon, even when it is 365 days.
-    start, forecast_days = _forecast_window(actual_days, forecast_days, explicit=history_end is not None)
+    start, forecast_days = _forecast_window(actual_days, forecast_days, explicit=explicit, data_end=data_end)
     # Days modelled between the history's end and forecast_start, then dropped from the output.
     lead_days = 0
     if forecast_start is not None:
@@ -316,7 +402,7 @@ def build_stl_forecast(
                 f"forecast_start {pd.Timestamp(forecast_start).date()}. Upload more recent history."
             )
     history_start = pd.Timestamp(actual_days[0])
-    history_end = pd.Timestamp(actual_days[-1]) + pd.Timedelta(days=1)
+    history_end = last_data_day + pd.Timedelta(days=1)
     history_days = (history_end - history_start).days
     # The upload size limit doesn't bound this: one stray row from years back made the history (and
     # every array below) span decades. Refuse before allocating anything per interval.
@@ -337,14 +423,24 @@ def build_stl_forecast(
         )
     history_index = pd.date_range(history_start, history_end, freq=f"{interval_minutes}min", inclusive="left")
     call_series = historical.set_index("interval_start")["call_volume"].reindex(history_index, fill_value=0)
-    call_series, missing_days = _fill_missing_days(
-        call_series, {pd.Timestamp(day) for day in actual_days}, intervals_per_day,
+    observed_days = (
+        set(pd.date_range(history_start, history_end, freq="D", inclusive="left"))
+        if windowed else {pd.Timestamp(day) for day in actual_days}
     )
+    call_series, missing_days = _fill_missing_days(call_series, observed_days, intervals_per_day)
     model_days = lead_days + forecast_days
     future_index = pd.date_range(start=start, periods=model_days * intervals_per_day, freq=f"{interval_minutes}min")
     output_start = start + pd.Timedelta(days=lead_days)
+    blend_config = BlendConfig(mode=trend_blend, blend_by=blend_by, requested_days=forecast_days)
     use_stl = history_days >= 14 and len(call_series) >= 2 * resolved_period
     use_annual = use_stl and annual_seasonality == "auto" and history_days >= MIN_ANNUAL_HISTORY_DAYS
+    # Under a year of history (annual_seasonality=auto) the blend still has a daily model: weekday shape plus an
+    # all-history level. With trend_blend=off, or annual_seasonality=off, the interval-level weekly STL is kept.
+    use_daily = (
+        use_stl and not use_annual and annual_seasonality == "auto"
+        and blend_config.active() and history_days >= MIN_DAILY_HISTORY_DAYS
+    )
+    baseline_expected = None
     decomposition = {
         "historical_intervals": int(len(call_series)),
         "observed_intervals": int(len(historical)),
@@ -361,18 +457,36 @@ def build_stl_forecast(
             "Disabled by annual_seasonality=off." if annual_seasonality == "off"
             else f"History spans {history_days} days; annual seasonality needs at least {MIN_ANNUAL_HISTORY_DAYS}."
         )
-    if use_annual:
+    if use_annual or use_daily:
         if progress_callback:
-            progress_callback(55, "Fitting daily STL with annual seasonality and US holiday effects...")
+            progress_callback(55, "Fitting daily STL with annual seasonality and US holiday effects..."
+                              if use_annual else "Fitting the daily model with recent-trend blending...")
         future_values, expected_values, components = predict_annual(
             call_series, future_index, intervals_per_day, trend_lookback_days,
+            annual=use_annual, blend=blend_config,
         )
+        baseline_expected = components.pop("baseline_expected")
         method = "STL"
-        logic = (
-            "Daily robust STL (weekly) with annual Fourier seasonality, US holiday multipliers, "
-            "damped recent trend, and weekday intraday profiles."
-        )
+        blended = blend_config.active()
+        if use_annual:
+            logic = (
+                "Daily robust STL (weekly) with annual Fourier seasonality, US holiday multipliers, "
+                + ("a long-history level blended with the last 3 months, month and week by days ahead, "
+                   if blended else "damped recent trend, ")
+                + "and weekday intraday profiles."
+            )
+        else:
+            logic = (
+                "Daily robust STL (weekly) with an all-history level blended with the last 3 months, month and week "
+                "by days ahead, US holiday multipliers, and weekday intraday profiles (no yearly curve: under a year "
+                "of history)."
+            )
         decomposition.update(components)
+        decomposition["annual_seasonality"] = use_annual
+        if not use_annual:
+            decomposition["annual_seasonality_reason"] = (
+                f"History spans {history_days} days; the yearly pattern needs at least {MIN_ANNUAL_HISTORY_DAYS}."
+            )
     elif use_stl:
         if progress_callback:
             progress_callback(55, "Fitting robust STL trend, seasonal, and residual components...")
@@ -411,6 +525,10 @@ def build_stl_forecast(
         "call_volume": np.asarray(future_values, dtype=np.int64),
         # Staffing uses the unrounded expectation: 0.2 calls per interval still needs someone answering.
         "expected_calls": np.round(np.asarray(expected_values, dtype=float), 4),
+        # The same expectation from long-history seasonality alone (no recent-trend adjustment).
+        "baseline_calls": np.round(
+            np.asarray(expected_values if baseline_expected is None else baseline_expected, dtype=float), 4,
+        ),
     })
     if lead_days:
         # Only forecast_start onwards is returned (and staffed).
@@ -468,6 +586,51 @@ def build_stl_forecast(
         "probability_waiting_percent": 2, "occupancy_percent": 2, "asa_seconds": 2,
     })[FORECAST_COLUMNS]
 
+    if lead_days > 7:
+        warnings.append(
+            f"The data ends {(start - pd.Timedelta(days=1)).date()}, {lead_days} days before the forecast starts "
+            f"({output_start.date()}). The days in between are modelled but not returned; re-run with newer data."
+        )
+    if forecast_days > 365 and use_annual:
+        warnings.append(
+            "Days beyond the first 12 months repeat the same yearly pattern, so they are low confidence."
+        )
+    if not use_annual and forecast_days > 90 and history_days < 365:
+        warnings.append(
+            f"The forecast ({forecast_days} days) is much longer than the history ({history_days} days): the yearly "
+            "pattern is unknown, so far-out days repeat the recent level and weekday shape only."
+        )
+    blend_block = decomposition.get("trend_blend")
+    change = (blend_block or {}).get("level_change")
+    if change:
+        warnings.append(
+            f"A lasting level change ({change['step_percent']:+.1f}%) was detected from {change['date']}; "
+            "recent weeks carry more weight in this forecast."
+        )
+    if duplicates_removed == 0 and outside_window:
+        warnings.append(f"{outside_window:,} records outside the history window were ignored.")
+    if history_days < 7:
+        sufficiency_level, sufficiency_text = "tiny", "Under 7 days of history: only one day is forecast, weekday-blind."
+    elif history_days < 28:
+        sufficiency_level, sufficiency_text = "short", (
+            "7 to 27 days: a rolling or weekly profile; no recent-trend blend, and week-to-week level is unproven."
+        )
+    elif history_days < MIN_ANNUAL_HISTORY_DAYS:
+        sufficiency_level, sufficiency_text = "ok", (
+            "28 to 364 days: weekday shape and recent trend; no yearly pattern (seasons are not learned)."
+        )
+    else:
+        sufficiency_level, sufficiency_text = "full", "A year or more: weekday, yearly and holiday patterns plus recent trend."
+    data_sufficiency = {
+        "level": sufficiency_level,
+        "history_days": int(history_days),
+        "history_start": history_start.date().isoformat(),
+        "history_end": (history_end - pd.Timedelta(days=1)).date().isoformat(),
+        "yearly_pattern": bool(use_annual),
+        "trend_blend_active": bool(blend_block),
+        "message": sufficiency_text,
+    }
+
     peak_row = forecast.loc[forecast["call_volume"].idxmax()]
     target_percent = clean_percent(target_service_level) * 100
     output_year = int(forecast["interval_start"].dt.year.iloc[0])
@@ -504,5 +667,14 @@ def build_stl_forecast(
             "datasets": sorted(dataset_summary, key=lambda item: item["first_call"]),
         },
         "decomposition_summary": decomposition,
+        "data_sufficiency": data_sufficiency,
+        "trend_blend": blend_block if blend_block else {
+            "mode": "off" if trend_blend == "off" else "not_applicable",
+            "reason": (
+                "Disabled by trend_blend=off." if trend_blend == "off"
+                else f"History spans {history_days} days; the recent-trend blend needs at least {MIN_DAILY_HISTORY_DAYS}."
+            ),
+        },
+        "warnings": warnings,
     }
     return forecast, summary
