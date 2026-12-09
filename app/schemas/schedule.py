@@ -9,8 +9,23 @@ class MonthlyScheduleRequest(BaseModel):
     agent_count: int | None = Field(default=None, gt=0, le=MAX_AGENT_COUNT)
     shift_start_times: list[str] | None = Field(
         default=None, min_length=3, max_length=3,
-        description="Three HH:MM start times in shift order, exactly 8 hours apart. Defaults: 00:00, 08:00, 16:00. Overnight shifts belong to their start date.",
+        description="Three HH:MM start times in shift order, exactly 8 hours apart. Defaults: 00:00, 08:00, 16:00. Overnight shifts belong to their start date. Use shift_start / shift_hours / shift_count instead for other layouts; do not send both.",
         examples=[["06:00", "14:00", "22:00"]],
+    )
+    shift_start: str | None = Field(
+        default=None, pattern=r"^(?:[01]\d|2[0-3]):[03]0$",
+        description="When the first shift starts, HH:00 or HH:30. Later shifts follow back to back. Default 00:00.",
+        examples=["06:00"],
+    )
+    shift_hours: float | None = Field(
+        default=None, ge=1, le=24,
+        description="Length of each shift in hours, from 1 to 24 in steps of 0.5. Default 8. Without shift_count it must divide 24.",
+        examples=[6],
+    )
+    shift_count: int | None = Field(
+        default=None, ge=1, le=24,
+        description="Shifts per day. shift_count x shift_hours must be 24 or less (shifts do not overlap); below 24 leaves closed hours that are not staffed. Default: enough shifts to fill the day (3 with the default 8 hours).",
+        examples=[4],
     )
     coverage_percent: float | None = Field(
         default=80, ge=50, le=99,
@@ -31,6 +46,13 @@ class MonthlyScheduleRequest(BaseModel):
         default=85, ge=1, le=100,
         description="Most of an agent's time that may go to calls (percent), for the simulated shifts; use the value the forecast was made with. 100 = no cap.",
     )
+
+    @field_validator("shift_hours")
+    @classmethod
+    def shift_hours_in_half_hours(cls, value: float | None) -> float | None:
+        if value is not None and (value * 2) % 1:
+            raise ValueError("shift_hours must be a whole or half number of hours (for example 6 or 7.5).")
+        return value
 
     @field_validator("shrinkage")
     @classmethod

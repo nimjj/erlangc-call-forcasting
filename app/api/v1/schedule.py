@@ -12,7 +12,7 @@ router = APIRouter(prefix="/schedule", tags=["Agent Scheduling"])
 @router.post(
     "/monthly",
     summary="Generate a monthly agent schedule",
-    description="Create three 8-hour shifts using optional shift_start_times. Returns schedule rows and summary.shifts plus coverage counts. Assignments use start dates for overnight shifts; inspect coverage_ok for shortages.",
+    description="Create the day's shifts (three 8-hour shifts by default; shift_start, shift_hours and shift_count set the first start, the length and the number) or use the older shift_start_times. Returns schedule rows and summary.shifts plus coverage counts. Assignments use start dates for overnight shifts; inspect coverage_ok for shortages.",
     responses={400: {"description": "Invalid shift times, forecast data, or insufficient agents."}},
 )
 def monthly_schedule(request: MonthlyScheduleRequest) -> dict:
@@ -30,6 +30,9 @@ def monthly_schedule(request: MonthlyScheduleRequest) -> dict:
             month=request.month,
             agent_count=request.agent_count,
             shift_start_times=request.shift_start_times,
+            shift_start=request.shift_start,
+            shift_hours=request.shift_hours,
+            shift_count=request.shift_count,
             coverage_percent=request.coverage_percent,
             night_minimum_agents=request.night_minimum_agents,
             weekend_minimum_agents=request.weekend_minimum_agents,

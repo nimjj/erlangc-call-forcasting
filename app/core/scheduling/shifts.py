@@ -7,7 +7,107 @@ from app.core.constants import SHIFT_DEFINITIONS
 from app.core.ingestion.cleaner import clean_percent
 from app.core.queuing.peak_staffing import simulate_shift_agents
 
-def shift_definitions(start_times: list[str] | None = None) -> list[dict]:
+_START = re.compile(r"(?:[01]\d|2[0-3]):[03]0")
+MAX_SHIFTS = 24
+
+
+def _num(value: float) -> int | float:
+    """8.0 -> 8, so whole hours read the same as the fixed definitions."""
+    return int(value) if float(value) == int(value) else float(value)
+
+
+def _clock(minute: float) -> str:
+    total = int(round(minute)) % 1440
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def resolve_shift_layout(
+    shift_start: str | None = None,
+    shift_hours: float | None = None,
+    shift_count: int | None = None,
+) -> tuple[str, float, int]:
+    """The first start, shift length (hours) and shifts per day from what the caller sent.
+
+    Missing values are filled so the shifts cover the day: 3 x 8 hours when nothing is given, a count of 24 / hours
+    when only the length is given (it must divide 24), a length of 24 / count when only the count is given. Shifts may
+    leave closed hours (count x hours below 24) but may not overlap (above 24).
+    """
+    start = "00:00" if shift_start is None else shift_start
+    if not isinstance(start, str) or not _START.fullmatch(start):
+        raise ValueError("shift_start must be a time on the hour or half hour in HH:MM format, like 06:00 or 06:30.")
+    if shift_hours is not None:
+        if isinstance(shift_hours, bool) or not isinstance(shift_hours, (int, float)) or not 1 <= shift_hours <= 24 or (shift_hours * 2) % 1:
+            raise ValueError("shift_hours must be from 1 to 24, in steps of half an hour.")
+    if shift_count is not None:
+        if isinstance(shift_count, bool) or not isinstance(shift_count, int) or not 1 <= shift_count <= MAX_SHIFTS:
+            raise ValueError(f"shift_count must be a whole number from 1 to {MAX_SHIFTS}.")
+    if shift_hours is None and shift_count is None:
+        return start, 8, 3
+    if shift_count is None:
+        if 48 % int(shift_hours * 2):
+            raise ValueError(f"shift_count is required when shift_hours ({shift_hours:g}) does not divide 24.")
+        return start, shift_hours, int(24 / shift_hours)
+    if shift_hours is None:
+        if 48 % shift_count:
+            raise ValueError(f"{shift_count} shifts do not split 24 hours into whole or half hours; send shift_hours as well.")
+        return start, _num(24 / shift_count), shift_count
+    if shift_count * shift_hours > 24:
+        raise ValueError(
+            f"{shift_count} shifts of {shift_hours:g} hours add up to {shift_count * shift_hours:g} hours; "
+            "shifts may not overlap, so the total must be 24 hours or less."
+        )
+    return start, shift_hours, shift_count
+
+
+def shift_definitions(
+    start_times: list[str] | None = None,
+    shift_start: str | None = None,
+    shift_hours: float | None = None,
+    shift_count: int | None = None,
+) -> list[dict]:
+    """The day's shifts: fixed (nothing sent), three 8-hour shifts at `start_times`, or `shift_count` shifts of
+    `shift_hours` from `shift_start`. Every shift of a date starts on that date; an overnight one ends the next day."""
+    flexible = shift_start is not None or shift_hours is not None or shift_count is not None
+    if flexible and start_times is not None:
+        raise ValueError("Send shift_start_times, or shift_start / shift_hours / shift_count, not both.")
+    if not flexible:
+        return _fixed_definitions(start_times)
+    start, hours, count = resolve_shift_layout(shift_start, shift_hours, shift_count)
+    first = int(start[:2]) * 60 + int(start[3:])
+    if hours == 8 and count == 3:
+        # The classic layout keeps its NIGHT / MORNING / EVENING codes, so saved schedules and edits stay valid.
+        return _fixed_definitions([_clock(first + 480 * index) for index in range(3)])
+    length = int(round(hours * 60))
+    result = []
+    for index in range(count):
+        begin = (first + index * length) % 1440
+        result.append({
+            "code": f"S{index + 1}",
+            "name": f"Shift {index + 1}",
+            "start_hour": begin / 60,
+            "end_hour": (begin + length) / 60,
+            "label": f"{_clock(begin)}-{_clock(begin + length)}",
+        })
+    return result
+
+
+def night_shift_codes(definitions: list[dict]) -> set[str]:
+    """Shifts over the middle of the night (02:00); the night minimum applies to them. None when a gap hides 02:00."""
+    return {
+        shift["code"] for shift in definitions
+        if (120 - shift["start_hour"] * 60) % 1440 < (shift["end_hour"] - shift["start_hour"]) * 60
+    }
+
+
+def shift_hours_of(definitions: list[dict]) -> int | float:
+    return _num(definitions[0]["end_hour"] - definitions[0]["start_hour"])
+
+
+def uncovered_hours(definitions: list[dict]) -> int | float:
+    return _num(max(24 - sum(shift["end_hour"] - shift["start_hour"] for shift in definitions), 0))
+
+
+def _fixed_definitions(start_times: list[str] | None = None) -> list[dict]:
     if start_times is None:
         return [dict(shift) for shift in SHIFT_DEFINITIONS]
     if len(start_times) != 3 or any(
@@ -48,6 +148,9 @@ def build_shift_requirements(
     shrinkage: float = 30,
     max_agents: int = 1000,
     max_occupancy: float = 85,
+    shift_start: str | None = None,
+    shift_hours: float | None = None,
+    shift_count: int | None = None,
 ) -> pd.DataFrame:
     """Agents required per shift.
 
@@ -55,6 +158,8 @@ def build_shift_requirements(
     With it, the shift is sized so that share of simulated shifts is fully covered (see
     app.core.queuing.peak_staffing); this needs call_volume and aht_seconds in the forecast.
     The minimums then raise night shifts and weekend day shifts to at least that many agents.
+    Shifts are three 8-hour shifts by default; shift_start_times, or shift_start / shift_hours / shift_count,
+    change them (see shift_definitions).
     """
 
     if forecast.empty:
@@ -66,7 +171,7 @@ def build_shift_requirements(
     if "scheduled_agents" not in forecast.columns:
         raise ValueError("Forecast must contain scheduled_agents.")
 
-    definitions = shift_definitions(shift_start_times)
+    definitions = shift_definitions(shift_start_times, shift_start, shift_hours, shift_count)
     frame = forecast.copy()
     frame["interval_start"] = pd.to_datetime(frame["interval_start"])
 
@@ -151,8 +256,11 @@ def build_shift_requirements(
                 max_occupancy=clean_percent(max_occupancy),
             )
 
-    is_night = requirements["shift_code"] == "NIGHT"
-    is_weekend_day = ~is_night & (requirements["date"].dt.dayofweek >= 5)
+    night_codes = night_shift_codes(definitions)
+    all_day_codes = {shift["code"] for shift in definitions if shift["end_hour"] - shift["start_hour"] >= 24}
+    is_night = requirements["shift_code"].isin(night_codes)
+    # A single 24-hour shift is both night and weekend day, so it gets the larger of the two minimums.
+    is_weekend_day = (~is_night | requirements["shift_code"].isin(all_day_codes)) & (requirements["date"].dt.dayofweek >= 5)
     requirements.loc[is_night, "required_agents"] = requirements.loc[is_night, "required_agents"].clip(lower=int(night_minimum_agents))
     requirements.loc[is_weekend_day, "required_agents"] = requirements.loc[is_weekend_day, "required_agents"].clip(lower=int(weekend_minimum_agents))
     return requirements

@@ -8,7 +8,7 @@ Contents: [1. The short version](#1-the-short-version) · [2. From call records 
 
 1. The service reads past call records, counts answered calls per half-hour, and predicts how many calls will arrive in each half-hour of a future period.
 2. For each half-hour it works out how many agents must be on the phones to answer calls fast enough (by default, 80% within 20 seconds), then adds a margin for breaks and absence (30%).
-3. It groups half-hours into three 8-hour shifts. A shift must have enough agents for its **busiest** half-hour, because the agents stay for the whole shift.
+3. It groups half-hours into shifts (three 8-hour shifts by default; the length, number and first start are configurable). A shift must have enough agents for its **busiest** half-hour, because the agents stay for the whole shift.
 4. Because the busiest half-hour is almost always busier than the forecast average, shifts are sized with a simulation, so that about 80% of shifts end up fully covered. Night shifts and weekend day shifts get a minimum of 3 agents.
 
 What to expect, measured on a test with the true answer known (section 5):
@@ -101,7 +101,7 @@ A half-hour with no calls needs no agents.
 
 ## 4. From half-hours to shifts
 
-The roster has three 8-hour shifts per day: night 00:00-08:00, morning 08:00-16:00 and evening 16:00-24:00 (the start times can be changed). Agents work a whole shift, so a shift needs **the agents for its busiest half-hour**.
+By default the roster has three 8-hour shifts per day: night 00:00-08:00, morning 08:00-16:00 and evening 16:00-24:00. The first start, the shift length (1-24 hours) and the number of shifts can be changed; shifts never overlap, and any hours they leave out are closed hours that are not staffed. Agents work a whole shift, so a shift needs **the agents for its busiest half-hour**.
 
 **Why the plain forecast under-covers.** The forecast gives the *average* number of calls per half-hour, often 1-2 in a small queue. Real calls are lumpy: a half-hour that averages 2 might see 0, 0, 4, 1, 5. The busiest half-hour of a shift is the maximum of several random counts, which is usually well above the maximum of their averages. In the test, the busiest half-hour of a morning averaged about twice the forecast average. Staffing to the plain forecast covered only 55% of shifts.
 
@@ -201,7 +201,7 @@ Coverage by type, current default: night 98%, morning 95%, evening 88%; weekdays
 |---|---|---|---|
 | L16 | The roster is built greedily | Not guaranteed to fill every shift even when the headcount estimate is met | Check `coverage_ok`; add agents or adjust shift times |
 | L17 | Months are generated independently | Weekly limits and rest rules do not carry across a month boundary | Review the first and last days of each month |
-| L18 | Shifts are three 8-hour blocks | No part-time, split or skill-based shifts, no single-queue-only model | Out of scope |
+| L18 | Every day has the same shifts, back to back, and an agent works one whole shift per day | No part-time, split, staggered or skill-based shifts, no single-queue-only model; shorter shifts need more agents for the same coverage | Out of scope |
 
 ### Running the service
 
@@ -227,7 +227,7 @@ Coverage by type, current default: night 98%, morning 95%, evening 88%; weekdays
 | Term | Meaning |
 |---|---|
 | AHT | Average handling time: how long an average call takes from answer to end |
-| Agent-shift | One agent working one 8-hour shift |
+| Agent-shift | One agent working one shift (8 hours by default) |
 | Bias | Total forecast minus total real, as a percentage. Negative means too few calls forecast |
 | Covered shift | A shift where the agents scheduled are at least the agents the real calls needed |
 | Erlang | A unit of workload: 1 Erlang is one agent talking for the whole interval |
