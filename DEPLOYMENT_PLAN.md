@@ -40,7 +40,7 @@ CORS_ALLOW_ORIGINS=http://localhost:8080,http://127.0.0.1:8080,http://localhost:
 Build the service container:
 
 ```bash
-docker build -t erlangc-forecast:v4.4.0 .
+docker build -t erlangc-forecast:v5.1.0 .
 ```
 
 *Build details:*
@@ -61,7 +61,7 @@ docker run -d \
   -p 127.0.0.1:8010:8010 \
   --env-file .env \
   -v erlangc_logs:/app/logs \
-  erlangc-forecast:v4.4.0
+  erlangc-forecast:v5.1.0
 ```
 
 ### Windows PowerShell:
@@ -71,7 +71,7 @@ docker run -d `
   -p 127.0.0.1:8010:8010 `
   --env-file .env `
   -v erlangc_logs:/app/logs `
-  erlangc-forecast:v4.4.0
+  erlangc-forecast:v5.1.0
 ```
 
 *(Note: If running directly in Python without Docker, use: `python -m uvicorn app.main:app --port 8010 --reload`)*
@@ -109,7 +109,7 @@ curl http://localhost:8010/health
 
 ### Expected Output:
 ```json
-{"status":"healthy","version":"4.4.0"}
+{"status":"healthy","version":"5.1.0"}
 ```
 
 And verify the service info root:
@@ -132,7 +132,7 @@ python tools/smoke_test.py --base-url http://localhost:8010
 
 ### Expected Output:
 ```text
-PASS  health  (version 4.4.0)
+PASS  health  (version 5.1.0)
 PASS  forecast  (HTTP 200, STL, 336 intervals, 247 calls)
 PASS  forecast rows carry what the scheduler needs
 PASS  background job completes  (status completed)

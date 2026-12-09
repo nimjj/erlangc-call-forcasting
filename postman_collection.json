@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "a918e32c-5f72-4b36-b18c-3bc635d96201",
 		"name": "CDR STL Forecast & Agent Scheduling API",
-		"description": "Postman collection for CDR STL Forecast & Agent Scheduling API (v4.4.0).\n\nIncludes endpoints for:\n- Health checks\n- Synchronous and Asynchronous STL Forecasting (multipart/form-data)\n- Job polling and Server-Sent Events (SSE)\n- Monthly Shift Scheduling & Roster Generation (application/json)\n- Model Backtesting (multipart/form-data)",
+		"description": "Postman collection for CDR STL Forecast & Agent Scheduling API (v5.1.0).\n\nIncludes endpoints for:\n- Health checks\n- Synchronous and Asynchronous STL Forecasting (multipart/form-data)\n- Job polling and Server-Sent Events (SSE)\n- Monthly Shift Scheduling & Roster Generation (application/json)\n- Model Backtesting (multipart/form-data)",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -53,7 +53,7 @@
 								"health"
 							]
 						},
-						"description": "Returns system health and current version: {\"status\":\"healthy\",\"version\":\"4.4.0\"}"
+						"description": "Returns system health and current version: {\"status\":\"healthy\",\"version\":\"5.1.0\"}"
 					},
 					"response": []
 				}
