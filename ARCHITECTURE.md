@@ -121,7 +121,7 @@ Why one worker: background jobs and their results live in the memory of the proc
 
 | Module | Role |
 |---|---|
-| `shifts.py` | `shift_definitions` (three 8-hour shifts, custom start times), `build_shift_requirements` (agents per day and shift; uses `peak_staffing` when `coverage_percent` is set, then applies the night and weekend minimums), `calculate_schedule_headcount` |
+| `shifts.py` | `shift_definitions` (three 8-hour shifts by default; first start, shift length and shift count are configurable), `build_shift_requirements` (agents per day and shift; uses `peak_staffing` when `coverage_percent` is set, then applies the night and weekend minimums), `calculate_schedule_headcount` |
 | `roster.py` | `build_monthly_agent_schedule`: greedy assignment under the one-shift-per-day, five-days-per-week and eight-hours-rest rules, producing the roster and a coverage summary |
 
 ### 4.6 Background jobs (`app/workers/`)

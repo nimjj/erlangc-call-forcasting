@@ -629,7 +629,10 @@ This small example demonstrates the request format. Supply the complete forecast
 | year | integer | Required |
 | month | integer | 1-12 |
 | agent_count | integer/null | Optional; 1-10,000 and at least the estimated minimum; null calculates it |
-| shift_start_times | array of strings/null | Optional; exactly three HH:MM times, eight hours apart in shift order |
+| shift_start_times | array of strings/null | Optional; exactly three HH:MM times, eight hours apart in shift order. Older form of the three fields below; do not send both |
+| shift_start | string/null | Optional; when the first shift starts, `HH:00` or `HH:30`. Default `00:00` |
+| shift_hours | number/null | Optional; length of each shift, 1-24 in steps of 0.5. Default 8. Without `shift_count` it must divide 24 |
+| shift_count | integer/null | Optional; shifts per day, 1-24. `shift_count x shift_hours` must be 24 or less. Default: enough shifts to fill the day (3 with 8 hours) |
 | coverage_percent | number/null | Default 80; 50-99. Share of shifts to cover fully; null uses the largest scheduled_agents per shift |
 | night_minimum_agents | integer | Default 3; 0-10,000. Minimum agents on the night shift |
 | weekend_minimum_agents | integer | Default 3; 0-10,000. Minimum agents on Saturday and Sunday day shifts |
@@ -646,19 +649,36 @@ In PowerShell, use curl.exe for these curl examples.
 
 ## Shift model
 
-Each shift lasts exactly eight hours. Defaults are 00:00, 08:00 and 16:00. With the example above:
+By default a day has three 8-hour shifts starting at 00:00, 08:00 and 16:00. Three optional fields change that:
 
-| Shift code | Start | End |
-|---|---|---|
-| NIGHT (1st shift) | 06:00 | 14:00 |
-| MORNING (2nd shift) | 14:00 | 22:00 |
-| EVENING (3rd shift) | 22:00 | 06:00 the next day |
+| Field | Meaning |
+|---|---|
+| `shift_start` | When the first shift starts (`HH:00` or `HH:30`). Later shifts follow back to back |
+| `shift_hours` | Length of each shift, 1-24 hours in steps of 0.5 |
+| `shift_count` | Number of shifts per day |
 
-Codes remain stable identifiers even when custom times change their time of day. For example, 06:15, 14:15 and 22:15 are valid. Times that overlap or leave gaps, such as 06:00, 14:00 and 23:00, return HTTP 400. A list with a length other than three fails request validation with HTTP 422.
+Missing values are filled so the shifts cover the day: nothing sent gives 3 x 8 hours; only `shift_hours` gives `24 / shift_hours` shifts (it must divide 24, otherwise send `shift_count` too); only `shift_count` gives `24 / shift_count` hours (it must be a whole or half hour). Examples, all starting at 06:00:
+
+| Request | Shifts |
+|---|---|
+| `shift_start: "06:00"` | 06:00-14:00, 14:00-22:00, 22:00-06:00 (NIGHT, MORNING, EVENING) |
+| `shift_start: "06:00", shift_hours: 6` | 06:00-12:00, 12:00-18:00, 18:00-00:00, 00:00-06:00 (S1-S4) |
+| `shift_start: "06:00", shift_hours: 12` | 06:00-18:00, 18:00-06:00 (S1, S2) |
+| `shift_start: "06:00", shift_hours: 4` | six 4-hour shifts (S1-S6) |
+| `shift_start: "06:00", shift_hours: 10, shift_count: 2` | 06:00-16:00, 16:00-02:00 (S1, S2), 4 closed hours |
+
+Rules:
+
+- Shifts never overlap. `shift_count x shift_hours` above 24 returns HTTP 400.
+- Below 24 hours the rest are closed hours: calls in them belong to no shift and are not staffed. The response reports `summary.uncovered_hours` and a line in `summary.warnings`.
+- A 3 x 8 layout keeps the codes NIGHT, MORNING and EVENING. Every other layout uses `S1`, `S2`, ... in order from the first shift, so codes are stable identifiers whatever time of day they start.
+- `shift_start_times` (exactly three times, eight hours apart, any minute such as 06:15; HTTP 400 otherwise, HTTP 422 for a list that is not three long) still works and gives the same result as `shift_start`. Sending it together with `shift_start`, `shift_hours` or `shift_count` returns HTTP 400.
+- The night minimum applies to the shift that covers 02:00 (none when a gap hides 02:00). The weekend minimum applies to the other shifts on Saturday and Sunday. A single 24-hour shift gets the larger of the two.
+- A shorter shift is a shorter working day: an agent still works one shift per day, so shorter shifts need more agents for the same coverage.
 
 An overnight assignment belongs to its start date. Required agents come from the forecast intervals overlapping the full shift (see Shift staffing), including the next date when supplied. At a forecast boundary only available intervals can be evaluated; the first date's early hours belong to the previous date's overnight assignment.
 
-summary.shifts reports code, name, start_hour, end_hour and label for all three shifts. end_hour can exceed 24 for overnight shifts. Schedule rows use the configured time range in shift.
+summary.shifts reports code, name, start_hour, end_hour and label for every shift; start_hour is the time of day the shift starts (0-23.5) and end_hour can exceed 24 for overnight shifts. summary.shift_hours, shift_count and uncovered_hours describe the layout. Schedule rows use the configured time range in shift.
 
 ## Shift staffing
 
@@ -706,6 +726,9 @@ Illustrative response with default shift times (values are not the result of the
     "minimum_agents": 30,
     "agent_count": 30,
     "shift_hours": 8,
+    "shift_count": 3,
+    "uncovered_hours": 0,
+    "warnings": [],
     "shifts": [
       {"code": "NIGHT", "name": "Night", "start_hour": 0, "end_hour": 8, "label": "00:00-08:00"},
       {"code": "MORNING", "name": "Morning", "start_hour": 8, "end_hour": 16, "label": "08:00-16:00"},

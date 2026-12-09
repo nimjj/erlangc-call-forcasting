@@ -1,7 +1,13 @@
 from __future__ import annotations
 from collections import defaultdict
 import pandas as pd
-from app.core.scheduling.shifts import build_shift_requirements, calculate_schedule_headcount, shift_definitions
+from app.core.scheduling.shifts import (
+    build_shift_requirements,
+    calculate_schedule_headcount,
+    shift_definitions,
+    shift_hours_of,
+    uncovered_hours,
+)
 
 def build_monthly_agent_schedule(
     forecast: pd.DataFrame,
@@ -9,14 +15,21 @@ def build_monthly_agent_schedule(
     month: int,
     agent_count: int | None = None,
     shift_start_times: list[str] | None = None,
+    shift_start: str | None = None,
+    shift_hours: float | None = None,
+    shift_count: int | None = None,
     **staffing_policy,
 ) -> tuple[pd.DataFrame, dict]:
 
+    definitions = shift_definitions(shift_start_times, shift_start, shift_hours, shift_count)
     requirements = build_shift_requirements(
         forecast=forecast,
         year=year,
         month=month,
         shift_start_times=shift_start_times,
+        shift_start=shift_start,
+        shift_hours=shift_hours,
+        shift_count=shift_count,
         **staffing_policy,
     )
 
@@ -163,13 +176,23 @@ def build_monthly_agent_schedule(
 
     coverage = pd.DataFrame(coverage_rows)
 
+    closed = uncovered_hours(definitions)
+    warnings = (
+        [f"The shifts cover {24 - closed:g} of 24 hours; calls in the other {closed:g} hours have no shift and are not staffed."]
+        if closed
+        else []
+    )
+
     summary = {
         "year": int(year),
         "month": int(month),
         "minimum_agents": int(minimum_agents),
         "agent_count": int(agent_count),
-        "shift_hours": 8,
-        "shifts": shift_definitions(shift_start_times),
+        "shift_hours": shift_hours_of(definitions),
+        "shift_count": len(definitions),
+        "uncovered_hours": uncovered_hours(definitions),
+        "warnings": warnings,
+        "shifts": definitions,
         "staffing_policy": {
             "coverage_percent": staffing_policy.get("coverage_percent"),
             "night_minimum_agents": staffing_policy.get("night_minimum_agents", 0),
