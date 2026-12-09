@@ -1,6 +1,6 @@
 # API Documentation — CDR STL Forecast & Agent Scheduling API
 
-**Version:** `5.0.0`
+**Version:** `5.1.0`
 
 **Default base URL:** `http://127.0.0.1:8000`
 
@@ -45,7 +45,7 @@ Returns service information and documentation link:
 ```json
 {
   "status": "healthy",
-  "version": "5.0.0"
+  "version": "5.1.0"
 }
 ```
 

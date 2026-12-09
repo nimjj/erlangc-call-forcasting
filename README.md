@@ -2,7 +2,7 @@
 
 A REST API that reads historical call-detail records (CDRs) from a contact centre, forecasts call volume, works out how many agents are needed, and builds a monthly roster of three 8-hour shifts. It ships as a Docker container that exposes the API on port 8010.
 
-**Version:** `5.0.0`
+**Version:** `5.1.0`
 
 ## What it does
 
@@ -14,8 +14,9 @@ A REST API that reads historical call-detail records (CDRs) from a contact centr
 
 The call forecast is typically off by about a fifth on any single day and by 5-6% over a month, and the shift plan covered about 93% of shifts in testing. Read [LOGIC_AND_LIMITATIONS.md](LOGIC_AND_LIMITATIONS.md) before relying on the numbers.
 
-### What is new in 5.0.0
+### What is new in 5.0.0 and 5.1.0
 
+- **Flexible shifts (5.1.0).** The monthly schedule no longer has to be three 8-hour shifts: `shift_start`, `shift_hours` and `shift_count` set the first start, the shift length (1 to 24 hours) and the number of shifts. 3 x 8 is still the default and gives the same result as before; hours left uncovered are reported and not staffed. See "Shift model" in [api_documentation.md](api_documentation.md).
 - **Built for re-running.** The platform keeps collecting calls, so a forecast can be re-run as often as weekly on all history to date. New request fields: `horizon` (`1w`, `1m`, `3m`, `6m`, `12m`, `24m`), `history_from` / `history_to` (the window the records are complete for), `as_of` (drop a partial last day), `trend_blend` and `blend_by`. A `forecast_start` (or `horizon`) now makes `forecast_days` literal: 365 means 365 days, no longer the automatic period.
 - **Recent trend, weighted by how far ahead.** The yearly model blends a long-history baseline with the last 3 months, month and week: near days follow recent data, far days follow seasonality (for example 3 months ahead: 40% seasonality, 30% last 3 months, 20% last month, 10% last week). A lasting level change is detected and the baseline re-based. The response shows the weights, ratios and any change (`trend_blend`), and each row gains `baseline_calls` (seasonality only). `trend_blend=off` restores the 4.x calculation. See [LOGIC_AND_LIMITATIONS.md](LOGIC_AND_LIMITATIONS.md#25-recent-trend-and-re-running-the-forecast).
 - **Under a year of history** (28 to 364 days) now uses a daily model with the same blend instead of the weekly interval STL (whose trend was never damped); `annual_seasonality=off` still keeps the interval STL.
@@ -41,7 +42,7 @@ Check that it is running (Docker marks the container healthy within about 30 sec
 
 ```powershell
 curl.exe http://127.0.0.1:8010/health
-# {"status":"healthy","version":"5.0.0"}
+# {"status":"healthy","version":"5.1.0"}
 python tools/smoke_test.py
 # 8 of 8 checks passed
 ```

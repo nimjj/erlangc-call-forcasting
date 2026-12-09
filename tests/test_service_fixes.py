@@ -130,7 +130,7 @@ class Jobs(unittest.TestCase):
         manager = TaskManager(max_workers=1, ttl_seconds=0)
         job_id = manager.create_job()
         manager.update_job(job_id, status="completed", result={"forecast": [1, 2, 3]})
-        time.sleep(0.01)
+        time.sleep(0.05)  # longer than the Windows clock tick (about 15 ms), or the TTL may not have passed
         self.assertIsNone(manager.get_job(job_id))
 
     def test_a_job_stays_queued_until_a_worker_starts_it(self):

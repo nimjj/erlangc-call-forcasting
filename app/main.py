@@ -75,7 +75,7 @@ def create_app() -> FastAPI:
             "Contact-centre demand forecasting using STL with short-history rolling profiles, Erlang C staffing, "
             "and monthly scheduling with three configurable 8-hour shifts."
         ),
-        version="5.0.0",
+        version="5.1.0",
     )
 
     @application.middleware("http")

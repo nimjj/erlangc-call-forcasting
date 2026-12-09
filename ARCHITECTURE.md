@@ -233,7 +233,7 @@ Interactive documentation is served at `/docs` (Swagger) and `/redoc`; the schem
 | Method | Route | Purpose |
 |---|---|---|
 | `GET` | `/` | Small JSON service message and link to `/docs` |
-| `GET` | `/health` | `{"status":"healthy","version":"5.0.0"}` |
+| `GET` | `/health` | `{"status":"healthy","version":"5.1.0"}` |
 | `POST` | `/api/v1/cdr/stl-forecast` | Forecast and staffing, returned directly |
 | `POST` | `/api/v1/cdr/stl-forecast/async` | Same, as a background job |
 | `GET` | `/api/v1/jobs/{job_id}` | Job status, progress and, when done, the result |
